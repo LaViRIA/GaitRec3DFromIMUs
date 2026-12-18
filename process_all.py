@@ -1,0 +1,1276 @@
+# Reconstructing 3D Lower-Limb Joint Trajectories During Gait from Four Wearable IMUs
+#
+# Moisés Badajoz-Martínez, Miguel-Ángel Mireles-Vázquez, Fernando Correa-Tomé, Magali Arellano-Vázquez, Felipe Torres-del-Carmen and Juan-Pablo Ramírez-Paredes
+#
+# Universidad de Guanajuato, Mexico, 2026-2027.
+#
+# Contact: jpi.ramirez@ugto.mx, jpiramirez@ieee.org
+
+"""
+Analytical reconstruction pipeline of the paper (Sec. III-D): IMU and marker file readers,
+input filter, rest calibration (Rodrigues), Madgwick filter or EKF, PCA heading alignment,
+SLERP pelvis, rigid kinematic chain, support-foot selection and global displacement.
+Also the library that reads the data files, imported by every other script. The settings of
+the paper are ANALYTICAL_CFG["3d"] (analytical_cfg()).
+"""
+import csv  # noqa: EXE002
+import sys
+from pprint import pprint
+
+import numpy as np
+from ahrs.filters import EKF, Madgwick
+from scipy.interpolate import interp1d
+from scipy.signal import butter, filtfilt, find_peaks
+from scipy.spatial.transform import Rotation as R
+from scipy.spatial.transform import Slerp
+from scipy.stats import pearsonr
+
+if sys.platform == "linux":
+    split_char = "/"
+else:
+    split_char = "\\"
+
+
+def rotation_matrix_from_vectors(vec_sensor, vec_world=[0, 0, 1]):
+    """Compute the rotation matrix that aligns vec_sensor with vec_world."""
+    vec_sensor = vec_sensor / np.linalg.norm(vec_sensor)
+    vec_world = vec_world / np.linalg.norm(vec_world)
+
+    v = np.cross(vec_sensor, vec_world)
+    c = np.dot(vec_sensor, vec_world)
+    s = np.linalg.norm(v)
+
+    # Rotation matrix (Rodrigues' formula)
+    if s < 1e-6:  # Parallel vectors
+        return np.eye(3)
+    else:
+        kmat = np.array([[0, -v[2], v[1]], [v[2], 0, -v[0]], [-v[1], v[0], 0]])
+        return np.eye(3) + kmat + kmat @ kmat * ((1 - c) / (s**2))
+
+
+def low_pass_filter(data, cutoff_freq, fs, order=3):
+    """
+    Applies a low-pass filter to the given data.
+
+    Args:
+        data (array-like): Array of values corresponding to the timestamps.
+        cutoff_freq (float): Cutoff frequency of the low-pass filter in Hz.
+        fs (float): Sampling frequency.
+        order (int): Filter order (default: 3).
+
+    Returns:
+        numpy.ndarray: Filtered data.
+    """
+    # Calculate the Nyquist frequency
+    nyq = 0.5 * fs
+    # Normalize the cutoff frequency
+    normal_cutoff = cutoff_freq / nyq
+    # Design the Butterworth filter
+    b, a = butter(order, normal_cutoff, btype="lowpass", analog=False)
+    # Apply the filter using filtfilt for zero-phase filtering
+    filtered_data = filtfilt(b, a, data)
+    return filtered_data
+
+
+def csv_comment(comment):
+    """
+    Parse a comment line from the CSV file and return a dictionary of measures.
+    The comment line is expected to start with a '#' character, followed by a space,
+    """
+    line = comment.replace("# ", "")
+    comment = line.strip()
+    measure = comment.split(";")[1:]
+    measures = {
+        m.split(":")[0]: n if (n := m.split(":")[1].strip()).isalpha() else float(n)
+        for m in measure
+    }
+    return measures
+
+
+def read_mcd_file(path: str, cutoff_freq=7, filter_order=6) -> dict[str, np.ndarray]:
+    """
+    Read the mcd file and return a dictionary with the data.
+
+    Args:
+        path (str): Path to the MCD CSV file.
+        cutoff_freq (float): Cutoff frequency for the low-pass filter in Hz (default: 7).
+        filter_order (int): Order of the Butterworth filter (default: 6).
+    """
+    # open the file and split it into dictionaries
+    with open(path, "r") as file:
+        measures = csv_comment(file.readline())
+        mcd_file = [row for row in csv.DictReader(file, delimiter=";")]
+    # convert the data into a dictionary of float numpy arrays
+    mcd_data = {
+        key: np.array(
+            [np.array(data[key].split(","), dtype=float) for data in mcd_file]
+        )
+        for key in mcd_file[0].keys()
+    }
+    # 'flatten' the time array so that it is one-dimensional
+    mcd_data["time"] = mcd_data["time"].flatten()
+    # add the measurements dictionary
+    mcd_data["measures"] = measures
+    # get the sampling frequency
+    fs = 1000 / np.mean(np.diff(mcd_data["time"]))
+    # convert the data to units (rad/s and m/s^2) and apply a low-pass filter
+    for i in ["RF", "RT", "LF", "LT"]:
+
+        mcd_data[f"gyro_{i}"] = (mcd_data[f"gyro_{i}"] / 16.4) * (np.pi / 180)
+        mcd_data[f"acceleration_{i}"] = (mcd_data[f"acceleration_{i}"] / 16_384) * 9.81
+        if cutoff_freq is not None:
+            mcd_data[f"gyro_{i}"] = np.array(
+                [
+                    low_pass_filter(
+                        mcd_data[f"gyro_{i}"].T[n],
+                        cutoff_freq,
+                        fs,
+                        order=filter_order,
+                    )
+                    for n in range(3)
+                ]
+            ).T
+
+            mcd_data[f"acceleration_{i}"] = np.array(
+                [
+                    low_pass_filter(
+                        mcd_data[f"acceleration_{i}"].T[n],
+                        cutoff_freq,
+                        fs,
+                        order=filter_order,
+                    )
+                    for n in range(3)
+                ]
+            ).T
+
+    return mcd_data
+
+
+def read_aruco_file(path: str) -> dict[str, np.ndarray]:
+    """
+    Read the arUco file and return a dictionary with the data.
+    """
+    # open the file and split it into dictionaries
+    with open(path, "r") as file:
+        aruco_file = [row for row in csv.DictReader(file, delimiter=";")]
+    # extract the keys
+    aruco_keys = aruco_file[0].keys()
+    # group the data of each key into a list
+    aruco_data_no_processed = {
+        key: [data[key] for data in aruco_file] for key in aruco_keys
+    }
+    # extract all the timestamps into an integer array
+    aruco_time = np.array([row["time"] for row in aruco_file], dtype=int)
+    # bind each datum to its timestamp
+    aruco_data = {
+        key: {
+            time: np.array(data.split(","), dtype=float)
+            for time, data in zip(aruco_time, aruco_data_no_processed[key])
+            if data != "" and time >= 0
+        }
+        for key in aruco_keys
+        if key != "time"
+    }
+    # split timestamps and data into two arrays, still linked by index
+    for key, values in aruco_data.items():
+        aruco_data[key] = {
+            "time": np.array(list(values.keys()), dtype=int),
+            "data": np.array([values[time] for time in values.keys()]),
+        }
+
+    return aruco_data
+
+
+def adjust_aruco_data(
+    aruco_data: dict[str, np.ndarray], direction
+) -> dict[str, np.ndarray]:
+    x_init = np.mean(
+        np.array(aruco_data[f"{direction}_ankle_position"]["data"][:10, 0])
+    )
+    y_init = np.mean(
+        np.array(aruco_data[f"{direction}_ankle_position"]["data"][:10, 1])
+    )
+    z_init = np.mean(
+        np.array(aruco_data[f"{direction}_ankle_position"]["data"][:10, 2])
+    )
+    init = np.array([x_init, y_init, z_init])
+
+    aruco_data["hip_position"]["data"] -= init
+    aruco_data["R_knee_position"]["data"] -= init
+    aruco_data["L_knee_position"]["data"] -= init
+    aruco_data["R_ankle_position"]["data"] -= init
+    aruco_data["L_ankle_position"]["data"] -= init
+
+    return aruco_data
+
+
+def transformation_matrix(position, rotation) -> np.ndarray:
+    """
+    Build a 4x4 transformation matrix from a 3D position and a quaternion.
+
+    Args:
+        position (list or numpy.ndarray): 3-element list or numpy array [x, y, z] with the position.
+        rotation: --
+    Returns:
+        numpy.ndarray: 4x4 transformation matrix.
+    """
+
+    # 1. Rotation matrix
+    rotation_matrix = rotation.as_matrix()
+
+    # 2. Translation matrix
+    translation_matrix = np.eye(4)
+    translation_matrix[:3, 3] = position
+
+    # 3. Full transformation matrix
+    transformation_matrix = np.eye(4)
+    transformation_matrix[:3, :3] = rotation_matrix
+    transformation_matrix[:3, 3] = position
+
+    return transformation_matrix
+
+
+def apply_transformation(transformation_matrix, point):
+    """
+    Apply a transformation matrix to a point.
+
+    Args:
+        transformation_matrix (numpy.ndarray): 4x4 transformation matrix.
+        point (list or numpy.ndarray): 3-element list or numpy array [x, y, z] with the point.
+
+    Returns:
+        numpy.ndarray: 3-element numpy array [x', y', z'] with the new position of the point.
+    """
+
+    # 1. Point in homogeneous coordinates
+    homogeneous_point = np.append(point, 1)  # add 1 to the end of the array
+    # change the array to be a 4x1 array.
+    homogeneous_point = homogeneous_point.reshape((4, 1))
+
+    # 2. Matrix multiplication
+    transformed_point = np.dot(transformation_matrix, homogeneous_point)
+
+    # 3. Extract the new position
+    # take the first 3 elements, and flatten the array.
+    new_point = transformed_point[:3].flatten()
+
+    return new_point
+
+
+def get_pose(quats, points: dict[str, np.ndarray]) -> dict[str, np.ndarray]:
+    pose = {}
+    # transformation matrix of the hip
+    T_h = transformation_matrix([0, 0, 0], quats["hip"])
+    # hip points
+    pose["hip_r"] = apply_transformation(T_h, points["hip_r"])
+    pose["hip_l"] = apply_transformation(T_h, points["hip_l"])
+    # Transformation matrix of the knees (relative to the hip)
+    # made of the translation (position) of the hip and the rotation of the femur
+    T_kr = transformation_matrix(pose["hip_r"], quats["rf"])
+    T_kl = transformation_matrix(pose["hip_l"], quats["lf"])
+    # knee points
+    pose["knee_r"] = apply_transformation(T_kr, points["knee_r"])
+    pose["knee_l"] = apply_transformation(T_kl, points["knee_l"])
+    # Transformation matrix of the ankles (relative to the knees)
+    # made of the translation (position) of the knee and the rotation of the tibia
+    T_ar = transformation_matrix(pose["knee_r"], quats["rt"])
+    T_al = transformation_matrix(pose["knee_l"], quats["lt"])
+    pose["ankle_r"] = apply_transformation(T_ar, points["ankle_r"])
+    pose["ankle_l"] = apply_transformation(T_al, points["ankle_l"])
+
+    return pose
+
+
+def get_all_poses(quats, points: dict[str, np.ndarray]) -> dict[str, np.ndarray]:
+    n = len(quats["rf"])
+    pose = {
+        "hip_r": np.empty((n, 3)),
+        "hip_l": np.empty((n, 3)),
+        "knee_r": np.empty((n, 3)),
+        "knee_l": np.empty((n, 3)),
+        "ankle_r": np.empty((n, 3)),
+        "ankle_l": np.empty((n, 3)),
+    }
+    for i in range(n):
+        current_quats = {
+            "rf": quats["rf"][i],
+            "lf": quats["lf"][i],
+            "rt": quats["rt"][i],
+            "lt": quats["lt"][i],
+            "hip": quats["hip"][i],
+        }
+        current_pose = get_pose(current_quats, points)
+        pose["hip_r"][i] = current_pose["hip_r"]
+        pose["hip_l"][i] = current_pose["hip_l"]
+        pose["knee_r"][i] = current_pose["knee_r"]
+        pose["knee_l"][i] = current_pose["knee_l"]
+        pose["ankle_r"][i] = current_pose["ankle_r"]
+        pose["ankle_l"][i] = current_pose["ankle_l"]
+    return pose
+
+
+def reorient_data(
+    accel: np.ndarray, gyro: np.ndarray, calibration_samples=100
+) -> tuple[np.ndarray, np.ndarray]:
+    rest = np.mean(accel[:calibration_samples], axis=0)
+    rest /= np.linalg.norm(rest)
+    accel_R = rotation_matrix_from_vectors(rest)
+    reoriented_accel = (accel_R @ accel.T).T
+    reoriented_gyro = (accel_R @ gyro.T).T
+
+    return reoriented_accel, reoriented_gyro
+
+
+def get_orientation(
+    mcd_data,
+    pca_percentile=5,
+    madgwick_gain=0.01,
+    slerp_clip_min=0.5,
+    slerp_clip_max=0.5,
+    calibration_samples=60,
+    fusion_filter="madgwick",
+) -> dict[str, np.ndarray]:
+    """
+    Get the orientation of the sensors using the Madgwick filter.
+    """
+    reoriented_data = {
+        "rf": reorient_data(
+            mcd_data["acceleration_RF"],
+            mcd_data["gyro_RF"],
+            calibration_samples=calibration_samples,
+        ),
+        "lf": reorient_data(
+            mcd_data["acceleration_LF"],
+            mcd_data["gyro_LF"],
+            calibration_samples=calibration_samples,
+        ),
+        "rt": reorient_data(
+            mcd_data["acceleration_RT"],
+            mcd_data["gyro_RT"],
+            calibration_samples=calibration_samples,
+        ),
+        "lt": reorient_data(
+            mcd_data["acceleration_LT"],
+            mcd_data["gyro_LT"],
+            calibration_samples=calibration_samples,
+        ),
+    }
+    # }
+    reoriented_accel = {
+        "rf": reoriented_data["rf"][0],
+        "lf": reoriented_data["lf"][0],
+        "rt": reoriented_data["rt"][0],
+        "lt": reoriented_data["lt"][0],
+    }
+    reoriented_gyro = {
+        "rf": reoriented_data["rf"][1],
+        "lf": reoriented_data["lf"][1],
+        "rt": reoriented_data["rt"][1],
+        "lt": reoriented_data["lt"][1],
+    }
+    # sampling rate of the trial (mean recorded rate)
+    s_p = 1000 / np.mean(np.diff(mcd_data["time"]))
+
+    if fusion_filter == "madgwick":
+        quats = {
+            "rf": R.from_quat(
+                Madgwick(
+                    reoriented_gyro["rf"],
+                    reoriented_accel["rf"],
+                    frequency=s_p,
+                    gain=madgwick_gain,
+                ).Q,
+                scalar_first=True,
+            ),
+            "lf": R.from_quat(
+                Madgwick(
+                    reoriented_gyro["lf"],
+                    reoriented_accel["lf"],
+                    frequency=s_p,
+                    gain=madgwick_gain,
+                ).Q,
+                scalar_first=True,
+            ),
+            "rt": R.from_quat(
+                Madgwick(
+                    reoriented_gyro["rt"],
+                    reoriented_accel["rt"],
+                    frequency=s_p,
+                    gain=madgwick_gain,
+                ).Q,
+                scalar_first=True,
+            ),
+            "lt": R.from_quat(
+                Madgwick(
+                    reoriented_gyro["lt"],
+                    reoriented_accel["lt"],
+                    frequency=s_p,
+                    gain=madgwick_gain,
+                ).Q,
+                scalar_first=True,
+            ),
+            "hip": np.empty(0),
+        }
+    else:
+        quats = {
+            "rf": R.from_quat(
+                EKF(
+                    gyr=reoriented_gyro["rf"],
+                    acc=reoriented_accel["rf"],
+                    frequency=s_p,
+                    frame="NED",
+                ).Q,
+                scalar_first=True,
+            ),
+            "lf": R.from_quat(
+                EKF(
+                    gyr=reoriented_gyro["lf"],
+                    acc=reoriented_accel["lf"],
+                    frequency=s_p,
+                    frame="NED",
+                ).Q,
+                scalar_first=True,
+            ),
+            "rt": R.from_quat(
+                EKF(
+                    gyr=reoriented_gyro["rt"],
+                    acc=reoriented_accel["rt"],
+                    frequency=s_p,
+                    frame="NED",
+                ).Q,
+                scalar_first=True,
+            ),
+            "lt": R.from_quat(
+                EKF(
+                    gyr=reoriented_gyro["lt"],
+                    acc=reoriented_accel["lt"],
+                    frequency=s_p,
+                    frame="NED",
+                ).Q,
+                scalar_first=True,
+            ),
+            "hip": np.empty(0),
+        }
+    for key in quats.keys():
+        if key == "hip":
+            continue
+
+        # ADVANCED METHOD: PCA on the gyroscope to find the knee hinge axis
+        gyro_data = reoriented_gyro[key]
+
+        # Filter to use only the moments of largest motion (swing phase of gait)
+        magnitudes = np.linalg.norm(gyro_data, axis=1)
+        threshold = np.percentile(
+            magnitudes, pca_percentile
+        )  # Use only the top (100-pca_percentile)% most active samples
+        movimiento = gyro_data[magnitudes > threshold]
+
+        if len(movimiento) > 10:
+            # Principal Component Analysis (PCA) via the NumPy covariance matrix
+            cov_matrix = np.cov(movimiento.T)
+            # Enforce strict symmetry to avoid numerical errors that lead to complex eigenvalues
+            cov_matrix = (cov_matrix + cov_matrix.T) / 2.0
+
+            if np.isfinite(cov_matrix).all():
+                # For real symmetric matrices, eigh guarantees real eigenvalues and eigenvectors
+                eigenvalues, eigenvectors = np.linalg.eigh(cov_matrix)
+
+                # The principal axis is the largest eigenvalue (functional flexion/extension axis)
+                principal_axis = np.real(eigenvectors[:, np.argmax(eigenvalues)])
+
+                # Project onto the horizontal plane (XY), ignoring gravity
+                axis_xy = np.real(principal_axis[:2]).astype(float)
+                norm_xy = np.linalg.norm(axis_xy)
+
+                if np.isfinite(norm_xy) and norm_xy > 1e-6:
+                    axis_xy = axis_xy / norm_xy
+
+                    # Force the vector to point towards positive Y to avoid 180° flips from the PCA sign ambiguity
+                    if axis_xy[1] < 0:
+                        axis_xy = -axis_xy
+
+                    yaw_angle = float(np.arctan2(axis_xy[1], axis_xy[0]))
+
+                    # Align this principal axis (sagittal hinge) with the global Y axis (pi/2)
+                    correction_yaw = float((np.pi / 2) - yaw_angle)
+                    if not np.isfinite(correction_yaw):
+                        correction_yaw = 0.0
+                else:
+                    correction_yaw = 0.0
+            else:
+                correction_yaw = 0.0
+        else:
+            correction_yaw = 0.0
+
+        rot_yaw_corr = R.from_euler("Z", correction_yaw)
+
+        quats[key] = rot_yaw_corr * quats[key]
+
+    # Apply a dynamic kinematic model to the hip (weighted Slerp)
+    hip_quats_list = []
+    for i in range(len(mcd_data["time"])):
+        # Determine which leg is in stance (lower angular velocity)
+        vel_rf = np.linalg.norm(reoriented_gyro["rf"][i])
+        vel_lf = np.linalg.norm(reoriented_gyro["lf"][i])
+        total_vel = vel_rf + vel_lf
+
+        # If the right leg (rf) is static, its velocity is low.
+        # Slerp interpolates: 0.0 -> rf, 1.0 -> lf
+        if total_vel < 1e-5:
+            weight = 0.5
+        else:
+            # Velocity-based weighting: if rf is still, the weight tends to 0.
+            weight = vel_rf / total_vel
+
+        # Clip the weight to [slerp_clip_min, slerp_clip_max]. The selected 0.5/0.5 (grid-search optimum) fixes it at 0.5: the pelvis is the Slerp midpoint of both femurs
+        weight = np.clip(weight, slerp_clip_min, slerp_clip_max)
+
+        slerp = Slerp([0, 1], R.concatenate([quats["rf"][i], quats["lf"][i]]))
+        hip_quats_list.append(slerp(weight).as_quat())
+
+    quats["hip"] = R.from_quat(np.array(hip_quats_list))
+    return quats
+
+
+def mcd_reconstruction(
+    mcd_data: dict[str, np.ndarray],
+    pca_percentile=5,
+    madgwick_gain=0.01,
+    slerp_clip_min=0.5,
+    slerp_clip_max=0.5,
+    calibration_samples=60,
+    fusion_filter="madgwick",
+    pivot_height_threshold=0.01,
+    swing_velocity_threshold=0.5,
+) -> dict[str, np.ndarray]:
+    direction = mcd_data["measures"]["direction"]
+
+    points = {
+        "hip_r": np.array([0, mcd_data["measures"]["hip_width"] / 2, 0]),
+        "knee_r": np.array([0, 0, -mcd_data["measures"]["femur_length"]]),
+        "ankle_r": np.array([0, 0, -mcd_data["measures"]["tibia_length"]]),
+        "hip_l": np.array([0, -mcd_data["measures"]["hip_width"] / 2, 0]),
+        "knee_l": np.array([0, 0, -mcd_data["measures"]["femur_length"]]),
+        "ankle_l": np.array([0, 0, -mcd_data["measures"]["tibia_length"]]),
+    }
+    quats = get_orientation(
+        mcd_data,
+        pca_percentile=pca_percentile,
+        madgwick_gain=madgwick_gain,
+        slerp_clip_min=slerp_clip_min,
+        slerp_clip_max=slerp_clip_max,
+        calibration_samples=calibration_samples,
+        fusion_filter=fusion_filter,
+    )
+
+    pose = get_all_poses(quats, points)
+    n = len(mcd_data["time"])
+    reconstruction = {
+        "hip_r": np.empty((n, 3)),
+        "hip_l": np.empty((n, 3)),
+        "knee_r": np.empty((n, 3)),
+        "knee_l": np.empty((n, 3)),
+        "ankle_r": np.empty((n, 3)),
+        "ankle_l": np.empty((n, 3)),
+    }
+
+    last_T_al = np.eye(4)
+    last_T_ar = np.eye(4)
+    for i in range(n):
+        if i == 0:
+            z_compare = 1 if direction == "R" else 0
+        else:
+            # 1. Kinematics (Z height difference)
+            diff_z = pose["ankle_l"][i][2] - pose["ankle_r"][i][2]
+
+            # 2. Dynamics (gyroscope magnitude of the shanks)
+            # During stance, the pivot leg barely rotates
+            mag_gyro_rt = np.linalg.norm(mcd_data["gyro_RT"][i])
+            mag_gyro_lt = np.linalg.norm(mcd_data["gyro_LT"][i])
+
+            # If the height difference is obvious (> pivot_height_threshold; 0.5 cm in the paper), trust the position
+            if abs(diff_z) > pivot_height_threshold:
+                z_compare = diff_z
+            else:
+                # Transition or double-support phase: the leg that moves less is the pivot.
+                # z_compare > 0 => right pivot, so we compute left - right.
+                z_compare = mag_gyro_lt - mag_gyro_rt
+
+        v_rt = mcd_data["gyro_RT"][i, 1]
+        v_lt = mcd_data["gyro_LT"][i, 1]
+
+        # Extra filter: if the presumed pivot is swinging strongly forward,
+        # force the switch to the opposite foot
+        if z_compare <= 0:  # Presumed left pivot
+            if v_lt > swing_velocity_threshold and v_lt > v_rt:
+                z_compare = 1
+        else:  # Presumed right pivot
+            if v_rt > swing_velocity_threshold and v_rt > v_lt:
+                z_compare = -1
+
+        # translate the ankle to the origin
+        if z_compare > 0:
+            T_a_2_o = transformation_matrix(
+                pose["ankle_r"][i], R.from_quat([1, 0, 0, 0], scalar_first=True)
+            )
+            T_pivot = last_T_ar
+        else:
+            T_a_2_o = transformation_matrix(
+                pose["ankle_l"][i], R.from_quat([1, 0, 0, 0], scalar_first=True)
+            )
+            T_pivot = last_T_al
+
+        T_acu = np.linalg.inv(T_a_2_o) @ T_pivot
+
+        reconstruction["hip_r"][i] = apply_transformation(T_acu, pose["hip_r"][i])
+        reconstruction["hip_l"][i] = apply_transformation(T_acu, pose["hip_l"][i])
+        reconstruction["knee_r"][i] = apply_transformation(T_acu, pose["knee_r"][i])
+        reconstruction["knee_l"][i] = apply_transformation(T_acu, pose["knee_l"][i])
+        reconstruction["ankle_r"][i] = apply_transformation(T_acu, pose["ankle_r"][i])
+        reconstruction["ankle_l"][i] = apply_transformation(T_acu, pose["ankle_l"][i])
+
+        last_T_al = transformation_matrix(
+            reconstruction["ankle_l"][i], R.from_quat([1, 0, 0, 0], scalar_first=True)
+        )
+        last_T_ar = transformation_matrix(
+            reconstruction["ankle_r"][i], R.from_quat([1, 0, 0, 0], scalar_first=True)
+        )
+
+
+    return reconstruction
+
+
+def euclidean_error_3Dpoint(a: np.ndarray, b: np.ndarray) -> float:
+    """
+    Calculate the Euclidean error between two 3D points.
+
+    Args:
+        a (numpy.ndarray): First 3D point.
+        b (numpy.ndarray): Second 3D point.
+
+    Returns:
+        float: Euclidean error.
+    """
+    return np.linalg.norm(a - b)
+
+
+def mean_absolute_error(a: np.ndarray, b: np.ndarray) -> float:
+    """
+    Calculate the mean absolute error between two arrays of 3D points.
+
+    Args:
+        a (numpy.ndarray): First array of 3D points.
+        b (numpy.ndarray): Second array of 3D points.
+
+    Returns:
+        float: Mean absolute error.
+    """
+    euclidean = np.linalg.norm(a - b, axis=1)
+    return np.abs(euclidean).mean()
+
+
+def interpolate_point(t, point):
+    return [
+        interp1d(t, point[:, 0]),
+        interp1d(t, point[:, 1]),
+        interp1d(t, point[:, 2]),
+    ]
+
+
+def homogenize_3dpoint_data(data_a, data_b, timestamp_a, timestamp_b):
+    a_int = interpolate_point(timestamp_a, data_a)
+    b_int = interpolate_point(timestamp_b, data_b)
+    t_min = max(min(timestamp_a), min(timestamp_b))
+    t_max = min(max(timestamp_a), max(timestamp_b))
+    c1 = timestamp_a >= t_min
+    c2 = timestamp_a <= t_max
+    t = timestamp_a[c1 & c2]
+
+    a_out = np.array([a_int[i](t) for i in range(3)]).T
+    b_out = np.array([b_int[i](t) for i in range(3)]).T
+    return t, a_out, b_out
+
+
+def measures_calculation(aruco, direction):
+    femur_common_time = set(aruco[f"knee_{direction.lower()}"]["time"]).intersection(
+        set(aruco[f"hip_{direction.lower()}"]["time"])
+    )
+    femur_lengths = []
+    tibia_lengths = []
+    for t in femur_common_time:
+        knee_idx = np.where(aruco[f"knee_{direction.lower()}"]["time"] == t)
+        knee = aruco[f"knee_{direction.lower()}"]["data"][knee_idx][0]
+        hip_idx = np.where(aruco[f"hip_{direction.lower()}"]["time"] == t)
+        hip = aruco[f"hip_{direction.lower()}"]["data"][hip_idx][0]
+
+        f_length = np.sqrt(
+            (knee[0] - hip[0]) ** 2 + (knee[1] - hip[1]) ** 2 + (knee[2] - hip[2]) ** 2
+        )
+
+        femur_lengths.append(f_length)
+
+    tibia_common_time = set(aruco[f"knee_{direction.lower()}"]["time"]).intersection(
+        set(aruco[f"ankle_{direction.lower()}"]["time"])
+    )
+    for t in tibia_common_time:
+        knee_idx = np.where(aruco[f"knee_{direction.lower()}"]["time"] == t)
+        knee = aruco[f"knee_{direction.lower()}"]["data"][knee_idx][0]
+        ankle_idx = np.where(aruco[f"ankle_{direction.lower()}"]["time"] == t)
+        ankle = aruco[f"ankle_{direction.lower()}"]["data"][ankle_idx][0]
+        t_length = np.sqrt(
+            (knee[0] - ankle[0]) ** 2
+            + (knee[1] - ankle[1]) ** 2
+            + (knee[2] - ankle[2]) ** 2
+        )
+        tibia_lengths.append(t_length)
+
+    return np.mean(femur_lengths), np.mean(tibia_lengths)
+
+
+def compute_displacement_velocity(positions, timestamps_ms, trim_ms=1000):
+    """
+    Compute the walking speed (m/s) from 3D positions and timestamps.
+    Trims the still periods at the start and end of the capture.
+
+    Args:
+        positions (np.ndarray): (N, 3) array of 3D positions.
+        timestamps_ms (np.ndarray): (N,) array of timestamps in milliseconds.
+        trim_ms (float): Milliseconds to trim at the start and end to avoid
+                         static periods that would bias the average.
+
+    Returns:
+        dict: Dictionary with:
+            - 'velocities': array of instantaneous speeds (m/s)
+            - 'timestamps': array of the corresponding timestamps (ms)
+            - 'mean_velocity': mean speed (m/s)
+            - 'std_velocity': standard deviation of the speed
+            - 'var_velocity': variance of the speed
+    """
+    # Trim still periods at the start and end
+    t_min = timestamps_ms[0] + trim_ms
+    t_max = timestamps_ms[-1] - trim_ms
+    mask = (timestamps_ms >= t_min) & (timestamps_ms <= t_max)
+
+    trimmed_pos = positions[mask]
+    trimmed_t = timestamps_ms[mask]
+
+    if len(trimmed_t) < 2:
+        return {
+            "velocities": np.array([]),
+            "timestamps": np.array([]),
+            "mean_velocity": 0.0,
+            "std_velocity": 0.0,
+            "var_velocity": 0.0,
+        }
+
+    # Position and time differences
+    dp = np.diff(trimmed_pos, axis=0)  # (N-1, 3)
+    dt = np.diff(trimmed_t) / 1000.0  # convert ms to seconds, (N-1,)
+
+    # Instantaneous speed (displacement magnitude / dt)
+    speeds = np.linalg.norm(dp, axis=1) / dt  # m/s
+
+    # Discard unrealistic speeds (> 5 m/s for human gait)
+    valid = speeds < 5.0
+    speeds = speeds[valid]
+    t_out = trimmed_t[1:][valid]
+
+    return {
+        "velocities": speeds,
+        "timestamps": t_out,
+        "mean_velocity": np.mean(speeds) if len(speeds) > 0 else 0.0,
+        "std_velocity": np.std(speeds) if len(speeds) > 0 else 0.0,
+        "var_velocity": np.var(speeds) if len(speeds) > 0 else 0.0,
+    }
+
+
+def compute_knee_angle(hip_pos, knee_pos, ankle_pos):
+    """
+    Compute the knee flexion angle from the hip, knee and ankle
+    positions.
+
+    Returns:
+        float: Knee flexion angle in degrees (0° = extended).
+    """
+    vec_femur = hip_pos - knee_pos
+    vec_tibia = ankle_pos - knee_pos
+    norm_f = np.linalg.norm(vec_femur)
+    norm_t = np.linalg.norm(vec_tibia)
+    if norm_f < 1e-10 or norm_t < 1e-10:
+        return 0.0
+    cos_angle = np.dot(vec_femur, vec_tibia) / (norm_f * norm_t)
+    cos_angle = np.clip(cos_angle, -1.0, 1.0)
+    return 180.0 - np.degrees(np.arccos(cos_angle))
+
+
+def compute_knee_angles_series(hip_pos, knee_pos, ankle_pos):
+    """Compute the time series of knee angles in degrees."""
+    n = min(len(hip_pos), len(knee_pos), len(ankle_pos))
+    return np.array(
+        [compute_knee_angle(hip_pos[i], knee_pos[i], ankle_pos[i]) for i in range(n)]
+    )
+
+
+def detect_stride_lengths(
+    ankle_positions, timestamps_ms, min_distance_samples=50, prominence=0.005
+):
+    """
+    Detect stride lengths from heel strikes (minima of the ankle Z).
+
+    Args:
+        ankle_positions (np.ndarray): Ankle positions (N, 3).
+        timestamps_ms (np.ndarray): Timestamps in ms.
+        min_distance_samples (int): Minimum distance between peaks in samples.
+        prominence (float): Minimum prominence to detect a heel strike.
+
+    Returns:
+        tuple: (stride_lengths_m, stride_times_ms)
+    """
+    z = ankle_positions[:, 2]
+    # Heel strikes = minima in Z → invert to use find_peaks
+    neg_z = -z
+    peaks, _ = find_peaks(neg_z, distance=min_distance_samples, prominence=prominence)
+
+    if len(peaks) < 2:
+        return np.array([]), np.array([])
+
+    stride_lengths = []
+    stride_times = []
+    # Each consecutive pair of heel strikes of the same foot = 1 stride
+    # Use alternate pairs (i, i+2) for strides of the same foot
+    for i in range(len(peaks) - 2):
+        p1 = ankle_positions[peaks[i]]
+        p2 = ankle_positions[peaks[i + 2]]
+        # Horizontal (X-Y) distance between heel strikes of the same foot
+        dx = p2[0] - p1[0]
+        dy = p2[1] - p1[1]
+        stride_len = np.sqrt(dx**2 + dy**2)
+        if stride_len > 0.1 and stride_len < 3.0:  # Discard unrealistic values
+            stride_lengths.append(stride_len)
+            stride_times.append(timestamps_ms[peaks[i]])
+
+    return np.array(stride_lengths), np.array(stride_times)
+
+
+# Configuration of the analytical pipeline. "initial": the starting point of the tuning of
+# Sec. III-E (revision/tune3d.py; f_c = 9 Hz, beta = 0.02). "3d": the selected configuration of Sec. III-E,
+# tuned on the 3D reference over the 80
+# training trials (revision/tune3d.py, coordinate descent; only the Madgwick gain changes
+# the training error by more than 0.5 mm). Every evaluation script reads it from here.
+ANALYTICAL_CFG = {
+    "initial": dict(
+        cutoff_freq=9,
+        filter_order=6,
+        pca_percentile=20,
+        madgwick_gain=0.02,
+        slerp_clip_min=0.5,
+        slerp_clip_max=0.5,
+        calibration_samples=100,
+        fusion_filter="madgwick",
+        pivot_height_threshold=0.005,
+        swing_velocity_threshold=0.3,
+    ),
+    "3d": dict(
+        cutoff_freq=13,
+        filter_order=6,
+        pca_percentile=20,
+        madgwick_gain=0.01,
+        slerp_clip_min=0.5,
+        slerp_clip_max=0.5,
+        calibration_samples=100,
+        fusion_filter="madgwick",
+        pivot_height_threshold=0.005,
+        swing_velocity_threshold=0.3,
+    ),
+}
+
+
+def analytical_cfg(mode=None):
+    """Keyword arguments of process_files for the given reference mode (default GT_MODE)."""
+    from models.targets3d import GT_MODE
+
+    return dict(ANALYTICAL_CFG[mode or GT_MODE])
+
+
+# NOTE: the defaults below (and those of mcd_reconstruction / get_orientation) are legacy values
+# kept for the standalone evaluations inside models/*.py and for the __main__ block of this file.
+# The settings of the paper are ANALYTICAL_CFG["3d"] (cutoff 13 Hz, PCA percentile 20,
+# calibration 100 samples, pivot height 0.005 m, swing velocity 0.3): every paper-producing script
+# passes them explicitly with **analytical_cfg().
+def process_files(
+    files: tuple[str, str],
+    cutoff_freq=7,
+    filter_order=6,
+    pca_percentile=5,
+    madgwick_gain=0.01,
+    slerp_clip_min=0.5,
+    slerp_clip_max=0.5,
+    calibration_samples=60,
+    fusion_filter="madgwick",
+    pivot_height_threshold=0.01,
+    swing_velocity_threshold=0.5,
+) -> any:
+    # Read the MCD (inertial sensors) and ArUco (ground truth) files.
+    mcd_data = read_mcd_file(
+        files[0], cutoff_freq=cutoff_freq, filter_order=filter_order
+    )
+    aruco_data = read_aruco_file(files[1])
+
+    # Determine the walking direction and the hidden (occluded) leg.
+    direction = mcd_data["measures"]["direction"]
+    hidden_leg = "L" if direction == "R" else "R"
+
+    # Shift the ArUco data so that it starts at the origin (0,0,0).
+    aruco_data = adjust_aruco_data(aruco_data, direction)
+    # Rearrange the ArUco data into a more convenient format for processing.
+    aruco_processed = {
+        "hip_r": aruco_data["hip_position"],
+        "hip_l": aruco_data["hip_position"],
+        "knee_r": aruco_data["R_knee_position"],
+        "knee_l": aruco_data["L_knee_position"],
+        "ankle_r": aruco_data["R_ankle_position"],
+        "ankle_l": aruco_data["L_ankle_position"],
+    }
+
+    for key in aruco_processed.keys():
+        aruco_processed[key]["data"][:, 1] = 0
+
+    # Compute the femur and tibia lengths from the ArUco data.
+    femur_length, tibia_length = measures_calculation(aruco_processed, direction)
+    # Update the measurements in the MCD data with the computed lengths.
+    mcd_data["measures"]["femur_length"] = femur_length
+    mcd_data["measures"]["tibia_length"] = tibia_length
+    if (
+        "hip_width" not in mcd_data["measures"]
+        or mcd_data["measures"]["hip_width"] <= 0.05
+    ):
+        mcd_data["measures"]["hip_width"] = 0.25
+    # 3D reference: 3D segment lengths of the reference joint centres and hip-joint-centre
+    # separation K_HIP * tape hip width (Sec. III-D).
+    from models.targets3d import K_HIP, lengths3d
+
+    fl3, tl3 = lengths3d(files[0], files[1])
+    mcd_data["measures"]["femur_length"] = fl3
+    mcd_data["measures"]["tibia_length"] = tl3
+    mcd_data["measures"]["hip_width"] = K_HIP * mcd_data["measures"]["hip_width"]
+
+    # Reconstruct the skeleton from the inertial-sensor data.
+    reconstruction = mcd_reconstruction(
+        mcd_data,
+        pca_percentile=pca_percentile,
+        madgwick_gain=madgwick_gain,
+        slerp_clip_min=slerp_clip_min,
+        slerp_clip_max=slerp_clip_max,
+        calibration_samples=calibration_samples,
+        fusion_filter=fusion_filter,
+        pivot_height_threshold=pivot_height_threshold,
+        swing_velocity_threshold=swing_velocity_threshold,
+    )
+    # Define a target rotation angle to align the reconstruction with the global coordinate frame.
+    z_target = 0 if direction == "L" else np.pi
+    # Build a transformation matrix to apply the rotation correction.
+    T_fix = transformation_matrix([0, 0, 0], R.from_euler("ZXY", [z_target, 0, 0]))
+    # Apply the transformation matrix to every point of the reconstruction.
+    for i in range(reconstruction["hip_r"].shape[0]):
+        reconstruction["hip_r"][i] = apply_transformation(
+            T_fix, reconstruction["hip_r"][i]
+        )
+        reconstruction["hip_l"][i] = apply_transformation(
+            T_fix, reconstruction["hip_l"][i]
+        )
+        reconstruction["knee_r"][i] = apply_transformation(
+            T_fix, reconstruction["knee_r"][i]
+        )
+        reconstruction["knee_l"][i] = apply_transformation(
+            T_fix, reconstruction["knee_l"][i]
+        )
+        reconstruction["ankle_r"][i] = apply_transformation(
+            T_fix, reconstruction["ankle_r"][i]
+        )
+        reconstruction["ankle_l"][i] = apply_transformation(
+            T_fix, reconstruction["ankle_l"][i]
+        )
+
+    # Homogenize the data so that the MCD and ArUco data share the same timestamps.
+    homogeneous_data = {}
+    for key in reconstruction.keys():
+        # Skip the hip of the hidden leg, since it is the same as the other one.
+        if key == f"hip_{hidden_leg.lower()}":
+            continue
+        # Interpolate and synchronize the reconstruction and ArUco data.
+        t, a_out, b_out = homogenize_3dpoint_data(
+            reconstruction[key],
+            aruco_processed[key]["data"],
+            mcd_data["time"],
+            aruco_processed[key]["time"],
+        )
+        trim_min = t > 1000
+        trim_max = t < t.max() - 500
+        trim = trim_min & trim_max
+        # Store the synchronized and trimmed data.
+        homogeneous_data[key] = {
+            "time": t[trim],
+            "mcd": a_out[trim],
+            "aruco": b_out[trim],
+        }
+
+    common_time = set()
+    # Compute several error metrics for each joint.
+    for key in homogeneous_data.keys():
+        # Euclidean error between the reconstruction and the ground truth.
+        homogeneous_data[key]["euclidean"] = np.linalg.norm(
+            homogeneous_data[key]["mcd"] - homogeneous_data[key]["aruco"], axis=1
+        )
+        homogeneous_data[key]["euclidean_mean"] = np.mean(
+            homogeneous_data[key]["euclidean"]
+        )
+        homogeneous_data[key]["mae"] = mean_absolute_error(
+            homogeneous_data[key]["mcd"], homogeneous_data[key]["aruco"]
+        )
+        homogeneous_data[key]["mae_mean"] = np.mean(homogeneous_data[key]["mae"])
+        # Variance and standard deviation of the Euclidean error.
+        homogeneous_data[key]["eu_var"] = np.var(homogeneous_data[key]["euclidean"])
+        homogeneous_data[key]["eu_std"] = np.std(homogeneous_data[key]["euclidean"])
+        # Find the set of times common to all data points.
+        if len(common_time) == 0:
+            common_time = set(homogeneous_data[key]["time"])
+        else:
+            common_time = common_time.intersection(set(homogeneous_data[key]["time"]))
+
+    # Compute the mean Euclidean error at each timestamp where all 5 points are present.
+    common_time = sorted(list(common_time))
+    five_points = np.empty((0, len(common_time)))
+    for key in homogeneous_data.keys():
+        # Filter the Euclidean errors to match the common times.
+        isin = np.isin(homogeneous_data[key]["time"], list(common_time))
+        try:
+            five_points = np.append(
+                five_points, [homogeneous_data[key]["euclidean"][isin]], axis=0
+            )
+        except Exception as e:
+            print(key)
+            print(e)
+            print(files)
+            pprint(five_points)
+            pprint([homogeneous_data[key]["euclidean"][isin]])
+            exit()
+
+    # Prepare arrays to store the MCD and ArUco positions at the common times.
+    mcd_common = np.empty((0, len(common_time), 3))
+    aruco_common = np.empty((0, len(common_time), 3))
+    for key in homogeneous_data.keys():
+        isin = np.isin(homogeneous_data[key]["time"], common_time)
+        mcd_common = np.append(mcd_common, [homogeneous_data[key]["mcd"][isin]], axis=0)
+        aruco_common = np.append(
+            aruco_common, [homogeneous_data[key]["aruco"][isin]], axis=0
+        )
+
+    # Compute the overall Euclidean error by averaging the positions of all points.
+    gen_eucliden_error = np.empty((0))
+    d_all_position = np.empty((0, 3))
+    m_all_position = np.empty((0, 3))
+    for i in range(len(common_time)):
+        d = mcd_common[:, i, :]
+        m = aruco_common[:, i, :]
+        d_position = np.mean(d, axis=0)
+        m_position = np.mean(m, axis=0)
+        d_all_position = np.append(d_all_position, [d_position], axis=0)
+        m_all_position = np.append(m_all_position, [m_position], axis=0)
+        err = euclidean_error_3Dpoint(d_position, m_position)
+        gen_eucliden_error = np.append(gen_eucliden_error, err)
+
+    # Compute the mean absolute error per axis for the visible leg.
+    axis_error = np.empty((0, 3))
+    for key in homogeneous_data.keys():
+        if key[-1] != hidden_leg.lower():
+            continue
+        axis_error = np.append(
+            axis_error,
+            [
+                [
+                    np.mean(
+                        np.abs(
+                            homogeneous_data[key]["mcd"][:, i]
+                            - homogeneous_data[key]["aruco"][:, i]
+                        )
+                    )
+                    for i in range(3)
+                ]
+            ],
+            axis=0,
+        )
+
+    # --- Walking speed computation ---
+    velocity_data = {}
+
+    # Speed from the ArUco markers (ground truth)
+    aruco_hip_key = "hip_r"
+    if aruco_hip_key in aruco_processed:
+        aruco_hip_t = aruco_processed[aruco_hip_key]["time"].astype(float)
+        aruco_hip_pos = aruco_processed[aruco_hip_key]["data"]
+        velocity_data["aruco_hip"] = compute_displacement_velocity(
+            aruco_hip_pos, aruco_hip_t, trim_ms=1000
+        )
+
+    rec_hip_pos = (reconstruction["hip_r"] + reconstruction["hip_l"]) / 2.0
+    velocity_data["reconstruction_hip"] = compute_displacement_velocity(
+        rec_hip_pos, mcd_data["time"], trim_ms=1000
+    )
+
+    for side in ["r", "l"]:
+        ankle_key = f"ankle_{side}"
+        if ankle_key in aruco_processed:
+            a_t = aruco_processed[ankle_key]["time"].astype(float)
+            a_pos = aruco_processed[ankle_key]["data"]
+            velocity_data[f"aruco_{ankle_key}"] = compute_displacement_velocity(
+                a_pos, a_t, trim_ms=1000
+            )
+        velocity_data[f"reconstruction_{ankle_key}"] = compute_displacement_velocity(
+            reconstruction[ankle_key], mcd_data["time"], trim_ms=1000
+        )
+
+    # =====================================================================
+    # ADDITIONAL SCIENTIFIC METRICS
+    # =====================================================================
+    extra_metrics = {}
+
+    # --- 1. RMSE per joint ---
+    rmse_per_joint = {}
+    for key in homogeneous_data.keys():
+        diff = homogeneous_data[key]["mcd"] - homogeneous_data[key]["aruco"]
+        rmse = np.sqrt(np.mean(diff**2))
+        rmse_per_joint[key] = rmse
+    extra_metrics["rmse_per_joint"] = rmse_per_joint
+    extra_metrics["rmse_mean"] = np.mean(list(rmse_per_joint.values()))
+
+    # --- 2. Pearson correlation per axis ---
+    pearson_per_joint = {}
+    axis_labels = ["X", "Y", "Z"]
+    for key in homogeneous_data.keys():
+        joint_corr = {}
+        for ax_i, ax_name in enumerate(axis_labels):
+            mcd_ax = homogeneous_data[key]["mcd"][:, ax_i]
+            aruco_ax = homogeneous_data[key]["aruco"][:, ax_i]
+            if np.std(mcd_ax) > 1e-10 and np.std(aruco_ax) > 1e-10:
+                r_val, p_val = pearsonr(mcd_ax, aruco_ax)
+            else:
+                r_val, p_val = 0.0, 1.0
+            joint_corr[ax_name] = {"r": r_val, "p_value": p_val}
+        pearson_per_joint[key] = joint_corr
+    extra_metrics["pearson_per_joint"] = pearson_per_joint
+
+    # --- 3. Bland-Altman data (overall mean position) ---
+    bland_altman = {}
+    for ax_i, ax_name in enumerate(axis_labels):
+        all_mcd_ax = np.concatenate(
+            [homogeneous_data[key]["mcd"][:, ax_i] for key in homogeneous_data.keys()]
+        )
+        all_aruco_ax = np.concatenate(
+            [homogeneous_data[key]["aruco"][:, ax_i] for key in homogeneous_data.keys()]
+        )
+        mean_vals = (all_mcd_ax + all_aruco_ax) / 2.0
+        diff_vals = all_mcd_ax - all_aruco_ax
+        bland_altman[ax_name] = {
+            "mean": mean_vals,
+            "diff": diff_vals,
+            "bias": np.mean(diff_vals),
+            "std_diff": np.std(diff_vals),
+            "upper_loa": np.mean(diff_vals) + 1.96 * np.std(diff_vals),
+            "lower_loa": np.mean(diff_vals) - 1.96 * np.std(diff_vals),
+        }
+    extra_metrics["bland_altman"] = bland_altman
+
+    # --- 4. Stride length ---
+    stride_data = {}
+    for side in ["r", "l"]:
+        ankle_key = f"ankle_{side}"
+        # From the reconstruction
+        rec_strides, rec_stride_t = detect_stride_lengths(
+            reconstruction[ankle_key], mcd_data["time"]
+        )
+        stride_data[f"reconstruction_{ankle_key}"] = {
+            "lengths": rec_strides,
+            "times": rec_stride_t,
+            "mean": np.mean(rec_strides) if len(rec_strides) > 0 else 0.0,
+            "std": np.std(rec_strides) if len(rec_strides) > 0 else 0.0,
+        }
+        # From ArUco
+        if ankle_key in aruco_processed:
+            aruco_ankle_pos = aruco_processed[ankle_key]["data"]
+            aruco_ankle_t = aruco_processed[ankle_key]["time"].astype(float)
+            aruco_strides, aruco_stride_t = detect_stride_lengths(
+                aruco_ankle_pos, aruco_ankle_t
+            )
+            stride_data[f"aruco_{ankle_key}"] = {
+                "lengths": aruco_strides,
+                "times": aruco_stride_t,
+                "mean": np.mean(aruco_strides) if len(aruco_strides) > 0 else 0.0,
+                "std": np.std(aruco_strides) if len(aruco_strides) > 0 else 0.0,
+            }
+    extra_metrics["stride_data"] = stride_data
+
+    # --- 5. Knee ROM (Range of Motion) ---
+    knee_rom = {}
+    for side in ["r", "l"]:
+        hip_key = f"hip_{side}"
+        knee_key = f"knee_{side}"
+        ankle_key = f"ankle_{side}"
+
+        # ROM from the reconstruction
+        rec_knee_angles = compute_knee_angles_series(
+            reconstruction[hip_key], reconstruction[knee_key], reconstruction[ankle_key]
+        )
+        knee_rom[f"reconstruction_{side}"] = {
+            "angles": rec_knee_angles,
+            "rom": np.max(rec_knee_angles) - np.min(rec_knee_angles),
+            "max": np.max(rec_knee_angles),
+            "min": np.min(rec_knee_angles),
+            "mean": np.mean(rec_knee_angles),
+        }
+
+        # ROM from ArUco (if synchronized data are available)
+        if knee_key in homogeneous_data:
+            aruco_knee_angles = compute_knee_angles_series(
+                (
+                    homogeneous_data[hip_key]["aruco"]
+                    if hip_key in homogeneous_data
+                    else homogeneous_data[f"hip_{direction.lower()}"]["aruco"]
+                ),
+                homogeneous_data[knee_key]["aruco"],
+                homogeneous_data[ankle_key]["aruco"],
+            )
+            mcd_knee_angles = compute_knee_angles_series(
+                (
+                    homogeneous_data[hip_key]["mcd"]
+                    if hip_key in homogeneous_data
+                    else homogeneous_data[f"hip_{direction.lower()}"]["mcd"]
+                ),
+                homogeneous_data[knee_key]["mcd"],
+                homogeneous_data[ankle_key]["mcd"],
+            )
+            knee_rom[f"aruco_{side}"] = {
+                "angles": aruco_knee_angles,
+                "rom": np.max(aruco_knee_angles) - np.min(aruco_knee_angles),
+                "max": np.max(aruco_knee_angles),
+                "min": np.min(aruco_knee_angles),
+                "mean": np.mean(aruco_knee_angles),
+            }
+            knee_rom[f"homogeneous_mcd_{side}"] = {
+                "angles": mcd_knee_angles,
+                "rom": np.max(mcd_knee_angles) - np.min(mcd_knee_angles),
+                "max": np.max(mcd_knee_angles),
+                "min": np.min(mcd_knee_angles),
+                "mean": np.mean(mcd_knee_angles),
+            }
+    extra_metrics["knee_rom"] = knee_rom
+
+    # Return the processing results.
+    return (
+        gen_eucliden_error,
+        sorted(list(common_time)),
+        reconstruction,
+        aruco_processed,
+        homogeneous_data,
+        velocity_data,
+        extra_metrics,
+    )

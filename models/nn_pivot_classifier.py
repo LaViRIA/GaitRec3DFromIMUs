@@ -1,0 +1,759 @@
+# Reconstructing 3D Lower-Limb Joint Trajectories During Gait from Four Wearable IMUs
+#
+# Moisés Badajoz-Martínez, Miguel-Ángel Mireles-Vázquez, Fernando Correa-Tomé, Magali Arellano-Vázquez, Felipe Torres-del-Carmen and Juan-Pablo Ramírez-Paredes
+#
+# Universidad de Guanajuato, Mexico, 2026-2027.
+#
+# Contact: jpi.ramirez@ugto.mx, jpiramirez@ieee.org
+
+"""
+Neural network: pivot-foot classifier (Pivot Classifier)
+===========================================================
+Architecture:
+  - Multi-layer feed-forward network (MLP) with Linear + BatchNorm + ReLU + Dropout.
+  - Input: concatenated vector of instantaneous IMU readings (24 features: accel, gyro of 4 sensors) + 4 anthropometric measurements.
+  - Output: binary sigmoid probability (1.0 = right foot in stance, 0.0 = left foot in stance).
+  - Loss function: Binary Cross Entropy with L2 regularization.
+
+Purpose:
+  - Determine the stance (pivot) foot with high accuracy at every time instant, to allow
+    accumulating strides and reconstructing the global displacement without optical sensors.
+
+Output directory: nn-results/pivot_classifier/
+Checkpoints: nn-results/pivot_classifier/checkpoints/best_pivot_classifier.pt
+
+Usage:
+    python -m models.nn_pivot_classifier          # Training (settings of the paper: train_all.sh)
+    (test-set evaluation: evaluate_full_neural_vs_analytical.py)
+"""
+
+import time
+import json
+import glob
+import random
+import argparse
+from pathlib import Path
+
+import numpy as np
+from scipy.interpolate import interp1d
+
+import torch
+from models.targets3d import config_tags, segment_lengths
+import torch.nn as nn
+from torch.utils.data import Dataset, DataLoader
+
+
+# Import the existing data-loading utilities
+from process_all import (
+    read_mcd_file,
+    read_aruco_file,
+    adjust_aruco_data,
+    low_pass_filter,
+)
+
+# ═══════════════════════════════════════════════════════════════════════
+#  CONFIGURATION AND CONSTANTS
+# ═══════════════════════════════════════════════════════════════════════
+
+DATASET_PATH = Path("DataSet")  # default: DataSet/ in the repository root (override with --dataset)
+DATA_SPLIT_PATH = (
+    Path(__file__).resolve().parent / "data_split.json"
+    if (Path(__file__).resolve().parent / "data_split.json").exists()
+    else Path("data_split.json")
+)
+RESULTS_DIR = Path("nn-results/pivot_classifier")
+CHECKPOINT_DIR = RESULTS_DIR / "checkpoints"
+CHECKPOINT_NAME = "best_pivot_classifier.pt"
+CHECKPOINT_PATH = CHECKPOINT_DIR / CHECKPOINT_NAME
+DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+# ── Filtering and data parameters ─────────────────────────────────────
+CUTOFF_FREQ = 7  # Hz, low-pass filter of the MCD
+FILTER_ORDER = 6  # Butterworth filter order
+
+# ── Training ─────────────────────────────────────────────────────────
+BATCH_SIZE = 1024
+LEARNING_RATE = 5e-3
+WEIGHT_DECAY = 1e-4
+EPOCHS = 100
+PATIENCE = 25
+GRAD_CLIP = 1.0
+BONE_NORM = 0.45
+
+# ── Channels and dimensions ───────────────────────────────────────────
+IMU_NAMES = ["RF", "LF", "RT", "LT"]
+SENSOR_CHANNELS = len(IMU_NAMES) * 6  # 24 channels (Acc X,Y,Z + Gyro X,Y,Z for 4 IMUs)
+ANTHROPOMETRIC_DIM = 4  # Femur, Tibia, Hip Width, Direction
+INPUT_DIM = SENSOR_CHANNELS + ANTHROPOMETRIC_DIM  # 28
+OUTPUT_DIM = 1  # Binary logit (1.0 = right foot, 0.0 = left foot)
+
+# ── MLP architecture (static feed-forward) ────────────────────────────
+HIDDEN_LAYERS = [16, 8, 8]
+DROPOUT_RATES = [0.15, 0.15, 0.15]
+
+
+# ═══════════════════════════════════════════════════════════════════════
+#  DATA PREPARATION AND GROUND-TRUTH EXTRACTION
+# ═══════════════════════════════════════════════════════════════════════
+
+
+def discover_captures(dataset_path: Path) -> list[tuple[str, str, str]]:
+    """Find the mcd-i.csv and arUcos-i.csv file pairs of each subject."""
+    subjects = sorted(glob.glob("*", root_dir=str(dataset_path)))
+    subjects = sorted([s for s in subjects if s.isdigit() and s != "0"], key=int)
+    captures = []
+    for s in subjects:
+        for i in range(4):
+            mcd_file = dataset_path / s / f"mcd-{i}.csv"
+            aruco_file = dataset_path / s / f"arUcos-{i}.csv"
+            if mcd_file.exists() and aruco_file.exists():
+                captures.append((str(mcd_file), str(aruco_file), s))
+    return captures
+
+
+def prepare_pivot_capture(mcd_path: str, aruco_path: str) -> dict | None:
+    """
+    Process an MCD/ArUco pair to produce pivot-foot classification data.
+    Ground Truth:
+        score_r = z_ankle_r + 0.1 * v_ankle_r
+        score_l = z_ankle_l + 0.1 * v_ankle_l
+        pivot_flag = 1.0 if score_r < score_l (right) else 0.0 (left)
+    """
+    try:
+        mcd_data = read_mcd_file(
+            mcd_path, cutoff_freq=CUTOFF_FREQ, filter_order=FILTER_ORDER
+        )
+        aruco_data = read_aruco_file(aruco_path)
+        direction = mcd_data["measures"]["direction"]
+
+        # Shift ArUco to the hip origin
+        aruco_data = adjust_aruco_data(aruco_data, direction)
+
+        aruco_processed = {
+            "hip": aruco_data["hip_position"],
+            "ankle_r": aruco_data["R_ankle_position"],
+            "ankle_l": aruco_data["L_ankle_position"],
+        }
+
+        # Filter the noise in Y
+        t_aruco = aruco_processed["hip"]["time"]
+        if len(t_aruco) > 1:
+            fs_aruco = 1000.0 / max(np.mean(np.diff(t_aruco)), 1.0)
+            for key in aruco_processed:
+                y_data = aruco_processed[key]["data"][:, 1]
+                try:
+                    y_filtered = low_pass_filter(
+                        y_data, cutoff_freq=2.0, fs=fs_aruco, order=3
+                    )
+                    aruco_processed[key]["data"][:, 1] = y_filtered
+                except Exception:
+                    pass
+
+        mcd_time = mcd_data["time"]
+        N = len(mcd_time)
+        sensor_data = np.zeros((N, SENSOR_CHANNELS), dtype=np.float64)
+        for idx, imu in enumerate(IMU_NAMES):
+            sensor_data[:, idx * 6 : idx * 6 + 3] = mcd_data[f"acceleration_{imu}"]
+            sensor_data[:, idx * 6 + 3 : idx * 6 + 6] = mcd_data[f"gyro_{imu}"]
+
+        # Interpolate ArUco to the MCD time base
+        aruco_raw_keys = ["hip", "ankle_r", "ankle_l"]
+        t_min_all = -np.inf
+        t_max_all = np.inf
+        for key in aruco_raw_keys:
+            aruco_t = aruco_processed[key]["time"].astype(float)
+            t_min_all = max(t_min_all, aruco_t.min())
+            t_max_all = min(t_max_all, aruco_t.max())
+
+        valid_time_mask = (mcd_time >= t_min_all) & (mcd_time <= t_max_all)
+        n_valid = int(np.sum(valid_time_mask))
+        if n_valid < 10:
+            return None
+        valid_mcd_time = mcd_time[valid_time_mask]
+
+        joints_at_mcd = {}
+        for key in ["ankle_r", "ankle_l"]:
+            aruco_t = aruco_processed[key]["time"].astype(float)
+            aruco_pos = aruco_processed[key]["data"]
+            joint_interp = [
+                interp1d(aruco_t, aruco_pos[:, i], kind="linear") for i in range(3)
+            ]
+            joints_at_mcd[key] = np.column_stack(
+                [joint_interp[i](valid_mcd_time) for i in range(3)]
+            )
+
+        # Ground-truth extraction for the pivot (Z and velocity)
+        z_r = joints_at_mcd["ankle_r"][:, 2]
+        z_l = joints_at_mcd["ankle_l"][:, 2]
+
+        dt = np.gradient(valid_mcd_time) / 1000.0
+        dt[dt == 0] = 1e-6
+
+        v_r = np.linalg.norm(
+            np.gradient(joints_at_mcd["ankle_r"], axis=0) / dt[:, np.newaxis], axis=1
+        )
+        v_l = np.linalg.norm(
+            np.gradient(joints_at_mcd["ankle_l"], axis=0) / dt[:, np.newaxis], axis=1
+        )
+
+        weight_v = 0.1
+        score_r = z_r + weight_v * v_r
+        score_l = z_l + weight_v * v_l
+
+        # 1.0 if the right foot is the pivot, 0.0 if it is the left one
+        pivot_is_right = (score_r < score_l).astype(np.float32)
+        hip_width = float(mcd_data["measures"].get("hip_width", 0.25))
+
+        # Full-3D reference: same score on the 3D ankle joint centres; the segment
+        # lengths are the 3D optical ones (as PoseNet and evaluate_full_neural_vs_analytical.py)
+        from revision.gt3d import build_gt3d
+
+        # The classifier needs only the hip and ankle markers, so its frames can extend
+        # beyond those of the 3D reference (which needs the knees too); those frames
+        # keep the marker-based label.
+        g3 = build_gt3d(mcd_path, aruco_path)
+        m3 = g3["valid_time_mask"]
+        if np.any(m3 & ~valid_time_mask):
+            raise ValueError("3D reference extends beyond the classifier frames")
+        dt3 = np.gradient(mcd_time[m3]) / 1000.0
+        dt3[dt3 == 0] = 1e-6
+        a_r, a_l = g3["gt"][:, 4], g3["gt"][:, 5]
+        v3_r = np.linalg.norm(np.gradient(a_r, axis=0) / dt3[:, np.newaxis], axis=1)
+        v3_l = np.linalg.norm(np.gradient(a_l, axis=0) / dt3[:, np.newaxis], axis=1)
+        lab3 = ((a_r[:, 2] + weight_v * v3_r) < (a_l[:, 2] + weight_v * v3_l)).astype(np.float32)
+        pivot_is_right[m3[valid_time_mask]] = lab3
+        femur_length, tibia_length = segment_lengths(g3["gt"])
+
+        first_valid = int(np.argmax(valid_time_mask))
+        last_valid = N - int(np.argmax(valid_time_mask[::-1])) - 1
+
+        return {
+            "sensor_data": sensor_data[first_valid : last_valid + 1],
+            "pivot_flag": pivot_is_right,
+            "femur_length": femur_length,
+            "tibia_length": tibia_length,
+            "hip_width": hip_width,
+            "direction": direction,
+            "mcd_time": valid_mcd_time,
+            "first_valid": first_valid,
+        }
+    except Exception as e:
+        print(f"  [ERROR] {Path(mcd_path).name}: {e}")
+        return None
+
+
+# ═══════════════════════════════════════════════════════════════════════
+#  DATASET PYTORCH
+# ═══════════════════════════════════════════════════════════════════════
+
+
+class GaitPivotDataset(Dataset):
+    """
+    Static dataset for binary pivot-foot classification.
+    Input: [normalized_sensors (24), normalized_anthropometry (4)] -> 28 features
+    Label: [pivot_flag (1)] (1.0 = right, 0.0 = left)
+    """
+
+    def __init__(
+        self, captures: list[dict], normalize: bool = True, stats: dict | None = None
+    ):
+        self.inputs = []
+        self.targets = []
+        all_sensors = []
+
+        for cap in captures:
+            sensor = cap["sensor_data"].astype(np.float32)
+            pivot_flag = cap["pivot_flag"].astype(np.float32).reshape(-1, 1)
+
+            anthro = np.array(
+                [
+                    cap["femur_length"] / BONE_NORM,
+                    cap["tibia_length"] / BONE_NORM,
+                    cap["hip_width"] / BONE_NORM,
+                    1.0 if cap["direction"] == "R" else 0.0,
+                ],
+                dtype=np.float32,
+            )
+
+            anthro_broadcast = np.tile(anthro, (len(sensor), 1))
+
+            self.inputs.append((sensor, anthro_broadcast))
+            self.targets.append(pivot_flag)
+            all_sensors.append(sensor)
+
+        if len(self.inputs) > 0:
+            self.sensor_data = np.concatenate([inp[0] for inp in self.inputs], axis=0)
+            self.anthro_data = np.concatenate([inp[1] for inp in self.inputs], axis=0)
+            self.target_data = np.concatenate(self.targets, axis=0)
+        else:
+            self.sensor_data = np.array([])
+            self.anthro_data = np.array([])
+            self.target_data = np.array([])
+
+        if stats is not None:
+            self.mean = stats["mean"]
+            self.std = stats["std"]
+        elif len(all_sensors) > 0:
+            all_sensor_arr = np.concatenate(all_sensors, axis=0)
+            self.mean = all_sensor_arr.mean(axis=0).astype(np.float32)
+            self.std = all_sensor_arr.std(axis=0).astype(np.float32)
+            self.std[self.std < 1e-8] = 1.0
+        else:
+            self.mean = np.zeros(SENSOR_CHANNELS, dtype=np.float32)
+            self.std = np.ones(SENSOR_CHANNELS, dtype=np.float32)
+
+        self.normalize = normalize
+
+        if len(self.sensor_data) > 0:
+            if self.normalize:
+                self.sensor_data = (self.sensor_data - self.mean) / self.std
+
+            x_np = np.concatenate([self.sensor_data, self.anthro_data], axis=1)
+            self.x = torch.from_numpy(x_np).float()
+            self.y = torch.from_numpy(self.target_data).float()
+        else:
+            self.x = torch.tensor([])
+            self.y = torch.tensor([])
+
+    def get_stats(self) -> dict:
+        return {"mean": self.mean, "std": self.std}
+
+    def __len__(self):
+        return len(self.x)
+
+    def __getitem__(self, idx):
+        return self.x[idx], self.y[idx]
+
+
+# ═══════════════════════════════════════════════════════════════════════
+#  MODEL ARCHITECTURES
+# ═══════════════════════════════════════════════════════════════════════
+
+
+class GaitStaticPivotNet(nn.Module):
+    """
+    Feed-forward MLP that predicts the pivot foot instant by instant.
+    Input: 28 features (24 IMU + 4 anthropometry).
+    Output: scalar logit (1 value without sigmoid, used with BCEWithLogitsLoss).
+    """
+
+    def __init__(
+        self,
+        input_dim=INPUT_DIM,
+        output_dim=OUTPUT_DIM,
+        hidden_layers=None,
+        dropout_rates=None,
+    ):
+        super().__init__()
+        if hidden_layers is None:
+            hidden_layers = HIDDEN_LAYERS
+        if dropout_rates is None:
+            dropout_rates = DROPOUT_RATES
+
+        layers = []
+        current_dim = input_dim
+
+        for h_dim, drop_rate in zip(hidden_layers, dropout_rates):
+            layers.append(nn.Linear(current_dim, h_dim))
+            layers.append(nn.BatchNorm1d(h_dim))
+            layers.append(nn.ReLU())
+            layers.append(nn.Dropout(drop_rate))
+            current_dim = h_dim
+
+        layers.append(nn.Linear(current_dim, output_dim))
+
+        self.net = nn.Sequential(*layers)
+        self._init_weights()
+
+    def _init_weights(self):
+        for m in self.modules():
+            if isinstance(m, nn.Linear):
+                nn.init.kaiming_normal_(m.weight, nonlinearity="relu")
+                if m.bias is not None:
+                    nn.init.zeros_(m.bias)
+
+    def forward(self, x):
+        return self.net(x)
+
+
+def print_model_summary(model: nn.Module):
+    """Print a summary of the neural model architecture and its size in parameters and KB/MB."""
+    print()
+    print("═" * 80)
+    print("  CLASSIFIER NETWORK ARCHITECTURE (GaitStaticPivotNet)")
+    print("═" * 80)
+    print(
+        f"  {'#':<4} │ {'Module / Layer':<28} │ {'Layer type':<20} │ {'Parameters':>15}"
+    )
+    print("  " + "─" * 76)
+
+    total_params = 0
+    trainable_params = 0
+
+    layers_to_show = (
+        list(model.net.named_children())
+        if hasattr(model, "net") and isinstance(model.net, nn.Sequential)
+        else list(model.named_children())
+    )
+
+    for idx, (name, child) in enumerate(layers_to_show, start=1):
+        p_count = sum(p.numel() for p in child.parameters())
+        p_train = sum(p.numel() for p in child.parameters() if p.requires_grad)
+        total_params += p_count
+        trainable_params += p_train
+        layer_type = child.__class__.__name__
+        print(f"  {idx:<4} │ {name:<28} │ {layer_type:<20} │ {p_count:>15,}")
+
+    param_bytes = total_params * 4  # float32 = 4 bytes
+    param_kb = param_bytes / 1024
+    param_mb = param_kb / 1024
+
+    print("  " + "─" * 76)
+    print(f"  {'TOTAL TRAINABLE PARAMETERS':<56} │ {trainable_params:>15,}")
+    print(
+        f"  {'APPROXIMATE MEMORY SIZE (Float32)':<56} │ {param_kb:>12.2f} KB ({param_mb:.4f} MB)"
+    )
+    print("═" * 80)
+    print()
+
+
+# ═══════════════════════════════════════════════════════════════════════
+#  TRAINING AND VALIDATION
+# ═══════════════════════════════════════════════════════════════════════
+
+
+def train_epoch(model, loader, optimizer, criterion, epoch, total_epochs):
+    model.train()
+    total_loss = 0.0
+    correct_preds = 0
+    total_samples = 0
+    n_batches = len(loader)
+
+    for i, (x, y) in enumerate(loader):
+        x, y = x.to(DEVICE), y.to(DEVICE)
+
+        optimizer.zero_grad()
+        logits = model(x)
+        loss = criterion(logits, y)
+
+        loss.backward()
+        nn.utils.clip_grad_norm_(model.parameters(), GRAD_CLIP)
+        optimizer.step()
+
+        total_loss += loss.item() * len(y)
+        preds = (torch.sigmoid(logits) > 0.5).float()
+        correct_preds += (preds == y).sum().item()
+        total_samples += len(y)
+
+        if total_epochs > 0 and (i + 1) % max(1, n_batches // 5) == 0:
+            progress = (i + 1) / n_batches
+            bar_len = 15
+            filled = int(bar_len * progress)
+            bar = "█" * filled + "░" * (bar_len - filled)
+            acc = correct_preds / total_samples
+            print(
+                f"\r  Epoch {epoch:3d}/{total_epochs} │{bar}│ Loss: {total_loss/total_samples:.4f} │ Acc: {acc*100:.2f}%",
+                end="",
+                flush=True,
+            )
+
+    avg_loss = total_loss / total_samples
+    avg_acc = correct_preds / total_samples
+    return avg_loss, avg_acc
+
+
+@torch.no_grad()
+def validate(model, loader, criterion):
+    model.eval()
+    total_loss = 0.0
+    correct_preds = 0
+    total_samples = 0
+
+    if len(loader) == 0:
+        return float("inf"), 0.0
+
+    for x, y in loader:
+        x, y = x.to(DEVICE), y.to(DEVICE)
+        logits = model(x)
+        loss = criterion(logits, y)
+
+        total_loss += loss.item() * len(y)
+        preds = (torch.sigmoid(logits) > 0.5).float()
+        correct_preds += (preds == y).sum().item()
+        total_samples += len(y)
+
+    avg_loss = total_loss / total_samples
+    avg_acc = correct_preds / total_samples
+    return avg_loss, avg_acc
+
+
+# ═══════════════════════════════════════════════════════════════════════
+#  EVALUATION AND PLOTTING
+# ═══════════════════════════════════════════════════════════════════════
+
+
+# ═══════════════════════════════════════════════════════════════════════
+#  MAIN PROGRAM
+# ═══════════════════════════════════════════════════════════════════════
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="Training of the pivot-foot neural classifier"
+    )
+    parser.add_argument(
+        "--epochs", type=int, default=EPOCHS, help="Number of training epochs"
+    )
+    parser.add_argument(
+        "--batch-size", type=int, default=BATCH_SIZE, help="Batch size"
+    )
+    parser.add_argument(
+        "--lr", type=float, default=LEARNING_RATE, help="Initial learning rate"
+    )
+    parser.add_argument(
+        "--patience", type=int, default=PATIENCE, help="Early-stopping patience"
+    )
+    parser.add_argument(
+        "--dataset", type=str, default=str(DATASET_PATH), help="Path to the dataset"
+    )
+    parser.add_argument("--seed", type=int, default=42, help="Random seed")
+    parser.add_argument(
+        "--data-split",
+        type=str,
+        default=str(DATA_SPLIT_PATH),
+        help="Path to the JSON file with the subject split (default: data_split.json)",
+    )
+    args = parser.parse_args()
+
+    # Set the random seeds
+    random.seed(args.seed)
+    np.random.seed(args.seed)
+    torch.manual_seed(args.seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(args.seed)
+
+    print("═" * 80)
+    print("  PIVOT-FOOT NEURAL CLASSIFIER (STATIC, INSTANT BY INSTANT)")
+    print("═" * 80)
+    print(f"  Dataset:       {args.dataset}")
+    print(f"  Data split:    {args.data_split}")
+    print(f"  Device:        {DEVICE}")
+    print(f"  Epochs:        {args.epochs}")
+    print(f"  Batch size:    {args.batch_size}")
+    print(f"  Learning Rate: {args.lr}")
+    print("═" * 80)
+
+    dataset_path = Path(args.dataset)
+    CHECKPOINT_DIR.mkdir(parents=True, exist_ok=True)
+    RESULTS_DIR.mkdir(parents=True, exist_ok=True)
+
+    print("\n  Discovering captures...")
+    captures_info = discover_captures(dataset_path)
+
+    if len(captures_info) == 0:
+        print("  [ERROR] No valid captures found.")
+        return
+
+    print("\n  Processing captures and generating the ArUco ground truth...")
+    subjects_data = {}
+    total_captures = len(captures_info)
+    success_count = 0
+    failed_count = 0
+    bar_len = 30
+
+    for idx, (mcd_path, aruco_path, subj) in enumerate(captures_info, start=1):
+        cap = prepare_pivot_capture(mcd_path, aruco_path)
+        if cap is not None:
+            if subj not in subjects_data:
+                subjects_data[subj] = []
+            subjects_data[subj].append(cap)
+            success_count += 1
+        else:
+            failed_count += 1
+
+        progress = idx / total_captures
+        filled = int(bar_len * progress)
+        bar = "█" * filled + "░" * (bar_len - filled)
+        print(
+            f"\r  Loading captures │{bar}│ {idx}/{total_captures} ({progress*100:.1f}%) │ ok {success_count} │ failed {failed_count}",
+            end="",
+            flush=True,
+        )
+
+    print(f"\n  Captures processed successfully: {success_count}")
+
+    # Split by subject (avoids data leakage)
+    split_path = Path(args.data_split)
+    with open(split_path, "r") as f:
+        split_info = json.load(f)
+    train_subjs = [str(s) for s in split_info.get("train_subjects", []) if str(s) in subjects_data]
+    val_subjs = [str(s) for s in split_info.get("val_subjects", []) if str(s) in subjects_data]
+    test_subjs = [str(s) for s in split_info.get("test_subjects", []) if str(s) in subjects_data]
+    print(f"\n  Dataset split by subject (from {split_path}):")
+
+    # Save the split used
+    split_record = {
+        "source": str(split_path),
+        "train_subjects": [int(s) if s.isdigit() else s for s in train_subjs],
+        "val_subjects": [int(s) if s.isdigit() else s for s in val_subjs],
+        "test_subjects": [int(s) if s.isdigit() else s for s in test_subjs],
+    }
+    with open(RESULTS_DIR / "data_split_used.json", "w") as f:
+        json.dump(split_record, f, indent=2)
+
+    train_caps = [c for s in train_subjs for c in subjects_data[s]]
+    val_caps = [c for s in val_subjs for c in subjects_data[s]]
+    test_caps = [c for s in test_subjs for c in subjects_data[s]]
+
+    print(
+        f"    Train ({len(train_subjs)} subjects): {train_subjs} -> {len(train_caps)} captures"
+    )
+    print(
+        f"    Val   ({len(val_subjs)} subjects): {val_subjs} -> {len(val_caps)} captures"
+    )
+    print(
+        f"    Test  ({len(test_subjs)} subjects): {test_subjs} -> {len(test_caps)} captures"
+    )
+
+    print("\n  Preparing tensors (Dataset)...")
+    train_dataset = GaitPivotDataset(train_caps)
+    norm_stats = train_dataset.get_stats()
+    val_dataset = GaitPivotDataset(val_caps, stats=norm_stats)
+
+    num_workers = 4 if torch.cuda.is_available() else 0
+    train_loader = DataLoader(
+        train_dataset,
+        batch_size=args.batch_size,
+        shuffle=True,
+        drop_last=True,
+        num_workers=num_workers,
+        pin_memory=True,
+        persistent_workers=(num_workers > 0),
+    )
+    val_loader = DataLoader(
+        val_dataset,
+        batch_size=args.batch_size,
+        shuffle=False,
+        num_workers=num_workers,
+        pin_memory=True,
+        persistent_workers=(num_workers > 0),
+    )
+
+    model = GaitStaticPivotNet().to(DEVICE)
+
+    # Actual training configuration, saved inside the .pt checkpoint
+    train_config = {
+        **config_tags(applies_aug=False),
+        "batch_size": args.batch_size,
+        "lr": args.lr,
+        "epochs": args.epochs,
+        "patience": args.patience,
+        "seed": args.seed,
+        "cutoff_freq": CUTOFF_FREQ,
+        "filter_order": FILTER_ORDER,
+        "train_subjects": train_subjs,
+        "val_subjects": val_subjs,
+        "test_subjects": test_subjs,
+        "hidden_layers": HIDDEN_LAYERS,
+        "dropout_rates": DROPOUT_RATES,
+    }
+    print_model_summary(model)
+
+    ckpt_path = CHECKPOINT_DIR / CHECKPOINT_NAME
+
+    fused_opt = torch.cuda.is_available()
+    try:
+        optimizer = torch.optim.AdamW(
+            model.parameters(),
+            lr=args.lr,
+            weight_decay=WEIGHT_DECAY,
+            fused=fused_opt,
+        )
+    except TypeError:
+        optimizer = torch.optim.AdamW(
+            model.parameters(), lr=args.lr, weight_decay=WEIGHT_DECAY
+        )
+
+    criterion = nn.BCEWithLogitsLoss()
+    scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
+        optimizer, mode="min", factor=0.5, patience=5
+    )
+
+    best_val_loss = float("inf")
+    best_epoch = 0
+    patience_counter = 0
+
+    history = {
+        "train_loss": [],
+        "val_loss": [],
+        "train_acc": [],
+        "val_acc": [],
+        "lr": [],
+    }
+
+    print("\n  Starting training...")
+    t_start = time.time()
+
+    for epoch in range(1, args.epochs + 1):
+        t_epoch = time.time()
+        tr_loss, tr_acc = train_epoch(
+            model, train_loader, optimizer, criterion, epoch, args.epochs
+        )
+        val_loss, val_acc = validate(model, val_loader, criterion)
+        scheduler.step(val_loss)
+
+        current_lr = optimizer.param_groups[0]["lr"]
+        history["train_loss"].append(tr_loss)
+        history["val_loss"].append(val_loss)
+        history["train_acc"].append(tr_acc)
+        history["val_acc"].append(val_acc)
+        history["lr"].append(current_lr)
+
+        elapsed = time.time() - t_epoch
+
+        if val_loss < best_val_loss:
+            best_val_loss = val_loss
+            best_epoch = epoch
+            patience_counter = 0
+            torch.save(
+                {
+                    "model_state_dict": model.state_dict(),
+                    "norm_stats": norm_stats,
+                    "epoch": epoch,
+                    "val_loss": val_loss,
+                    "val_acc": val_acc,
+                    "config": train_config,
+                },
+                ckpt_path,
+            )
+            print(
+                f"\r  Epoch {epoch:3d}/{args.epochs} │ Train L: {tr_loss:.4f} Acc: {tr_acc*100:.2f}% │ Val L: {val_loss:.4f} Acc: {val_acc*100:.2f}% * │ {elapsed:.1f}s"
+            )
+        else:
+            patience_counter += 1
+            print(
+                f"\r  Epoch {epoch:3d}/{args.epochs} │ Train L: {tr_loss:.4f} Acc: {tr_acc*100:.2f}% │ Val L: {val_loss:.4f} Acc: {val_acc*100:.2f}%   │ {elapsed:.1f}s",
+                end="",
+            )
+            if epoch % 10 == 0:
+                print("", flush=True)
+
+            if patience_counter >= args.patience:
+                print(
+                    f"\n  Early stopping at epoch {epoch} (best epoch: {best_epoch})"
+                )
+                break
+
+    total_time = time.time() - t_start
+    print(f"\n  Training completed in {total_time / 60:.1f} min")
+    print(
+        f"  Best validation loss: {best_val_loss:.6f} (Acc: {history['val_acc'][best_epoch-1]*100:.2f}%) at epoch {best_epoch}"
+    )
+
+    # Save the JSON history
+    with open(RESULTS_DIR / "training_history.json", "w") as f:
+        json.dump(history, f, indent=4)
+
+
+if __name__ == "__main__":
+    main()

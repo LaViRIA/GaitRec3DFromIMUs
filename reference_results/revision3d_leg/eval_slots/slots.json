@@ -1,0 +1,75 @@
+{
+ "static": {
+  "seeds": [
+   42,
+   1,
+   2,
+   3,
+   4
+  ],
+  "diverged": [],
+  "spares": {}
+ },
+ "pivot": {
+  "seeds": [
+   42,
+   1,
+   2,
+   3,
+   4
+  ],
+  "diverged": [],
+  "spares": {}
+ },
+ "tcn": {
+  "seeds": [
+   42,
+   1,
+   2,
+   3,
+   4
+  ],
+  "diverged": [],
+  "spares": {}
+ },
+ "ttl": {
+  "seeds": [
+   42,
+   1,
+   2,
+   3,
+   4
+  ],
+  "diverged": [],
+  "spares": {}
+ },
+ "trans": {
+  "seeds": [
+   42,
+   1,
+   2,
+   5,
+   4
+  ],
+  "diverged": [
+   [
+    3,
+    0.255334
+   ]
+  ],
+  "spares": {
+   "5": {
+    "best_val": 0.006543,
+    "diverged": false
+   },
+   "6": {
+    "best_val": 0.009008,
+    "diverged": false
+   },
+   "7": {
+    "best_val": 0.334948,
+    "diverged": true
+   }
+  }
+ }
+}

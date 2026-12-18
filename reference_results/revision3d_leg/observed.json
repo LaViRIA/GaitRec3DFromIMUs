@@ -1,0 +1,29 @@
+[
+ {
+  "Method": "Analytical",
+  "MPJPE (paper, interpolated GT)": 0.11819953890641527,
+  "MPJPE observed only": 0.11997411404424572,
+  "untrimmed, interpolated": 0.12817458568774823,
+  "untrimmed, observed": 0.12992403761977714,
+  "knee (obs.)": 0.12249856299054057,
+  "ankle (obs.)": 0.1169358855933122
+ },
+ {
+  "Method": "TCN Lite (released)",
+  "MPJPE (paper, interpolated GT)": 0.09782929012956253,
+  "MPJPE observed only": 0.09595535920738939,
+  "untrimmed, interpolated": 0.1114433052578395,
+  "untrimmed, observed": 0.10922853300086026,
+  "knee (obs.)": 0.09657543121144278,
+  "ankle (obs.)": 0.09978294940357674
+ },
+ {
+  "Method": "Transformer (released)",
+  "MPJPE (paper, interpolated GT)": 0.08517160432683012,
+  "MPJPE observed only": 0.08363538222356061,
+  "untrimmed, interpolated": 0.09476378236275675,
+  "untrimmed, observed": 0.09311645142011175,
+  "knee (obs.)": 0.08631996874695103,
+  "ankle (obs.)": 0.0932518177604412
+ }
+]
